@@ -4,6 +4,7 @@ App simples que mostra:
 
 - **Mais consumo**: apps que ficaram mais tempo ativos nos últimos 7 dias (na tela + rodando em segundo plano), que costumam ser os que mais gastam bateria.
 - **Não uso**: apps instalados por você que não são abertos há 30, 60, 90, 180 ou 365 dias. Toque no app para ir direto à tela de desinstalar.
+- **Limpeza**: cache de cada app (com atalho para limpar), APKs esquecidos, arquivos grandes e pastas vazias para apagar, e quanto de RAM e armazenamento está em uso.
 - **Bateria do sistema**: atalho para a tela oficial de uso de bateria do Android, que mostra o percentual exato.
 
 ## Como gerar o APK pelo GitHub (sem instalar nada no PC)

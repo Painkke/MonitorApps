@@ -8,9 +8,13 @@ import android.app.AppOpsManager
 import android.app.usage.StorageStatsManager
 import android.app.usage.UsageStats
 import android.app.usage.UsageStatsManager
+import android.content.ActivityNotFoundException
+import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
@@ -22,8 +26,15 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.StatFs
+import android.os.StrictMode
 import android.os.storage.StorageManager
+import android.provider.BaseColumns
+import android.media.ThumbnailUtils
+import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Size
+import android.webkit.MimeTypeMap
+import android.widget.FrameLayout
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -65,6 +76,8 @@ class MainActivity : Activity() {
     private var cache: List<AppItem>? = null
     private var foundFiles: MutableList<FoundFile>? = null
     private var scanning = false
+    private val thumbExecutor = Executors.newFixedThreadPool(2)
+    private val thumbs = HashMap<String, Bitmap>()
 
     private lateinit var listBox: LinearLayout
     private lateinit var status: TextView
@@ -327,19 +340,128 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(6), dp(8))
+            setPadding(dp(8), dp(8), dp(6), dp(8))
             setBackgroundColor(Color.WHITE)
+            setOnClickListener { openFile(f) }
         }
+
+        // Miniatura (vídeos e fotos) com ▶ por cima dos vídeos
+        val mime = mimeOf(f.file)
+        val thumbBox = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#DDE3E0")) }
+        val thumb = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        thumbBox.addView(thumb, FrameLayout.LayoutParams(-1, -1))
+        if (mime.startsWith("video/")) {
+            thumbBox.addView(TextView(this).apply {
+                text = "▶"
+                textSize = 20f
+                setTextColor(Color.WHITE)
+                setShadowLayer(6f, 0f, 0f, Color.BLACK)
+                gravity = Gravity.CENTER
+            }, FrameLayout.LayoutParams(-1, -1))
+        }
+        if (mime.startsWith("video/") || mime.startsWith("image/")) loadThumb(f.file, mime, thumb)
+        row.addView(thumbBox, LinearLayout.LayoutParams(dp(56), dp(56)))
+
         val root = Environment.getExternalStorageDirectory().absolutePath
         val where = f.file.parent?.removePrefix(root)?.ifEmpty { "/" } ?: ""
         val sizeTxt = if (f.kind == KIND_EMPTY) "" else " · ${fmtSize(f.size)}"
-        row.addView(textBlock(f.file.name, "${f.kind}$sizeTxt\nem $where"), LinearLayout.LayoutParams(0, -2, 1f))
+        val hint = if (f.kind == KIND_BIG) "\nToque para abrir" else ""
+        row.addView(textBlock(f.file.name, "${f.kind}$sizeTxt\nem $where$hint"), LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(Button(this).apply {
             text = "Apagar"
             setOnClickListener { confirmDelete(listOf(f)) }
         })
         val lp = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }
         listBox.addView(row, lp)
+    }
+
+    private fun mimeOf(f: File): String {
+        val ext = f.extension.lowercase(Locale.ROOT)
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun loadThumb(f: File, mime: String, iv: ImageView) {
+        val key = f.absolutePath
+        thumbs[key]?.let { iv.setImageBitmap(it); return }
+        iv.tag = key
+        val size = dp(56)
+        thumbExecutor.execute {
+            val bmp: Bitmap? = try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    if (mime.startsWith("video/")) ThumbnailUtils.createVideoThumbnail(f, Size(size, size), null)
+                    else ThumbnailUtils.createImageThumbnail(f, Size(size, size), null)
+                } else {
+                    if (mime.startsWith("video/")) {
+                        ThumbnailUtils.createVideoThumbnail(f.absolutePath, MediaStore.Video.Thumbnails.MINI_KIND)
+                    } else {
+                        val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
+                        BitmapFactory.decodeFile(f.absolutePath, opts)
+                    }
+                }
+            } catch (e: Exception) {
+                null
+            }
+            if (bmp != null) {
+                mainHandler.post {
+                    thumbs[key] = bmp
+                    if (iv.tag == key) iv.setImageBitmap(bmp)
+                }
+            }
+        }
+    }
+
+    private fun openFile(f: FoundFile) {
+        when (f.kind) {
+            KIND_EMPTY -> {
+                Toast.makeText(this, "Pasta vazia: não tem nada dentro.", Toast.LENGTH_SHORT).show()
+                return
+            }
+            KIND_APK -> {
+                Toast.makeText(this, "É um instalador de app. Se o app já está instalado, pode apagar.", Toast.LENGTH_LONG).show()
+                return
+            }
+        }
+        val mime = mimeOf(f.file)
+        val mediaUri = mediaUriOf(f.file, mime)
+        val uri = if (mediaUri != null) {
+            mediaUri
+        } else {
+            // Arquivo fora da galeria: libera abrir pelo caminho direto
+            StrictMode.setVmPolicy(StrictMode.VmPolicy.Builder().build())
+            Uri.fromFile(f.file)
+        }
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(this, "Nenhum app do celular consegue abrir este arquivo.", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Não consegui abrir: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Procura o arquivo na galeria do Android para abrir do jeito "oficial"
+    @Suppress("DEPRECATION")
+    private fun mediaUriOf(f: File, mime: String): Uri? {
+        val base = when {
+            mime.startsWith("video/") -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            mime.startsWith("image/") -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            mime.startsWith("audio/") -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            else -> MediaStore.Files.getContentUri("external")
+        }
+        return try {
+            contentResolver.query(
+                base, arrayOf(BaseColumns._ID),
+                "${MediaStore.MediaColumns.DATA}=?", arrayOf(f.absolutePath), null
+            )?.use { c ->
+                if (c.moveToFirst()) ContentUris.withAppendedId(base, c.getLong(0)) else null
+            }
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun textBlock(title: String, detail: String): LinearLayout {
